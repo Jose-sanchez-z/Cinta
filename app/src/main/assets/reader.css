@@ -1,0 +1,17 @@
+body{background:#0a0b0f;color:#dfe5f0;max-width:43rem;margin:auto;padding:10px 21px 80px;overflow-wrap:anywhere;font-family:Inter,sans-serif}
+@font-face{font-family:Inter;src:url('/inter.ttf')}
+@font-face{font-family:Mono;src:url('/jetbrainsmono.ttf')}
+h1,h2,h3,h4{color:#fafbff;line-height:1.25;letter-spacing:-.025em;margin-top:1.35em}
+h1{font-size:1.55em} h2{font-size:1.3em} h3{font-size:1.1em}
+img,video{max-width:100%;height:auto;border-radius:13px}
+a{color:var(--accent)}
+blockquote{border-left:3px solid var(--accent);margin:12px 0;padding:4px 18px;color:#a4adbf}
+table{overflow-x:auto;display:block;border-collapse:collapse;font-size:.85em}
+td,th{padding:9px;border:1px solid #30384a}
+th{background:#1b1f2b}
+pre{border:1px solid #2a3140;background:#161b26;border-radius:15px;overflow:hidden}
+code{font-family:Mono,monospace;color:#9de4fa;font-size:.84em;line-height:1.55}
+pre code.hljs{background:#161b26;overflow-x:auto;display:block}
+.bar{display:flex;justify-content:space-between;color:#a4adbf;padding:10px 15px;background:#1e2431;font:13px Inter}
+button{background:none;border:0;color:var(--accent);font:13px Inter}
+mark{background:#54432a;color:#ffdc86}

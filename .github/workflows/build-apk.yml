@@ -1,0 +1,77 @@
+name: Compilar Cinta
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Exigir firma de distribución
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      BUILD_NUMBER: ${{ github.run_number }}
+      VERSION_BASE: ${{ vars.VERSION_BASE || '100000' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Preparar Android
+        run: sdkmanager 'platforms;android-35' 'build-tools;34.0.0'
+      - name: Pruebas, análisis y APK de desarrollo
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug -PbuildNumber="$BUILD_NUMBER" -PversionBase="$VERSION_BASE"
+      - name: Conservar APK de desarrollo
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cinta-Debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - name: Comprobar firma y construir APK de distribución
+        id: sign
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          REQUIRED: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$KEYSTORE_BASE64" || -z "$KEYSTORE_PASSWORD" || -z "$KEY_ALIAS" || -z "$KEY_PASSWORD" ]]; then
+            echo "::warning::Faltan secretos de firma. Solo está disponible Cinta-Debug."
+            if [[ "$REQUIRED" == true ]]; then exit 1; fi
+            exit 0
+          fi
+          umask 077
+          export CINTA_STORE="$RUNNER_TEMP/cinta.jks"
+          trap 'rm -f "$CINTA_STORE"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$CINTA_STORE"
+          unset KEYSTORE_BASE64
+          ./gradlew --no-daemon assembleRelease -PbuildNumber="$BUILD_NUMBER" -PversionBase="$VERSION_BASE"
+          mkdir dist
+          apk="Cinta-v1.0.$BUILD_NUMBER.apk"
+          cp app/build/outputs/apk/release/app-release.apk "dist/$apk"
+          cd dist
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose --print-certs "$apk"
+          sha256sum "$apk" > "$apk.sha256"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.sign.outputs.ready == 'true'
+        with:
+          name: Cinta-APK
+          path: dist/
+          if-no-files-found: error
