@@ -110,6 +110,16 @@ abstract class Library {
         get(id)?.let { put(edit(it)) }
     }
 
+    // SAF-only items can hold favorites, notes and playback position without being
+    // treated as MediaStore entries by the library or the file mutation menu.
+    @Transaction
+    open suspend fun reelItem(clip: Item, toggle: Boolean): Item {
+        val saved = find(clip.source) ?: clip.copy(available = false)
+        val updated = if (toggle) saved.copy(favorite = !saved.favorite) else saved
+        put(updated)
+        return updated
+    }
+
     @Transaction
     open suspend fun drop(id: String) {
         unindex(id)
@@ -149,12 +159,20 @@ abstract class Library {
     }
 }
 
-@Database(entities = [Item::class, Note::class, Document::class], version = 1, exportSchema = true)
+@Database(
+    entities = [Item::class, Note::class, Document::class, ReelSectionEntity::class],
+    version = 2,
+    exportSchema = true,
+)
 abstract class CintaDatabase : RoomDatabase() {
     abstract fun library(): Library
 
+    abstract fun sections(): ReelSections
+
     companion object {
         fun create(ctx: Context) =
-            Room.databaseBuilder(ctx, CintaDatabase::class.java, "cinta.db").build()
+            Room.databaseBuilder(ctx, CintaDatabase::class.java, "cinta.db")
+                .addMigrations(REELS_MIGRATION)
+                .build()
     }
 }

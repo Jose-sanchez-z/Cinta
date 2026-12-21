@@ -126,6 +126,9 @@ fun CintaUI(a: MainActivity) {
                                 launcher.launch(permissions)
                             }
                         }
+                        composable("reels/{section}") { entry ->
+                            ReelViewer(requireNotNull(entry.arguments?.getString("section")))
+                        }
                         composable("search") { Page { Search() } }
                         composable("settings") { Page { Settings() } }
                         composable("storage") { Page { Storage() } }
@@ -184,13 +187,14 @@ fun Page(body: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.fillMaxSize().safeDrawingPadding(), content = body)
 }
 
-val tabs = listOf("Inicio", "Videos", "Guardados", "Carpetas")
+val tabs = listOf("Inicio", "Videos", "Guardados", "Carpetas", "Reels")
 val icons =
     listOf(
         Icons.Rounded.Home,
         Icons.Rounded.PlayCircle,
         Icons.Rounded.Bookmarks,
         Icons.Rounded.Folder,
+        Icons.Rounded.VideoLibrary,
     )
 
 @Composable
@@ -216,7 +220,7 @@ fun Root(
                         tab == i,
                         { tab = i },
                         { Icon(icons[i], label) },
-                        label = { Text(label, fontSize = 11.sp, maxLines = 1) },
+                        label = { Text(label, fontSize = 10.sp, maxLines = 1) },
                         colors =
                             NavigationBarItemDefaults.colors(
                                 indicatorColor = accent.copy(.13f),
@@ -292,6 +296,7 @@ fun Root(
                     1 -> LibraryList(videos, 1)
                     2 -> LibraryList(vault, 2)
                     3 -> Folders(videos)
+                    4 -> SectionsScreen(allowed)
                 }
             }
         }

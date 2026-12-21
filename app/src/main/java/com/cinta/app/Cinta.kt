@@ -15,7 +15,9 @@ val Context.settings by preferencesDataStore("settings")
 @HiltAndroidApp
 class Cinta : Application(), ImageLoaderFactory {
     val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    val library by lazy { CintaDatabase.create(this).library() }
+    private val database by lazy { CintaDatabase.create(this) }
+    val library by lazy { database.library() }
+    val sections by lazy { database.sections() }
 
     override fun newImageLoader() =
         ImageLoader.Builder(this).components { add(VideoFrameDecoder.Factory()) }.build()
