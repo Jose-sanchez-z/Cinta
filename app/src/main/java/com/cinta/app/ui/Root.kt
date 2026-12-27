@@ -33,6 +33,7 @@ import com.cinta.app.data.*
 import com.cinta.app.domain.*
 import com.cinta.app.offline.*
 import com.cinta.app.player.*
+import com.cinta.app.vault.VaultManager
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.flowOf
 
@@ -61,6 +62,12 @@ fun CintaUI(a: MainActivity) {
         )
     val font = FontFamily(Font(R.font.inter), Font(R.font.inter, FontWeight.Bold))
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1000)
+            if (VaultManager.idleExpired()) VaultManager.lock()
+        }
+    }
     val permissions =
         when {
             SDK_INT >= 34 -> arrayOf(READ_MEDIA_VIDEO, READ_MEDIA_VISUAL_USER_SELECTED)
@@ -132,6 +139,7 @@ fun CintaUI(a: MainActivity) {
                         composable("search") { Page { Search() } }
                         composable("settings") { Page { Settings() } }
                         composable("storage") { Page { Storage() } }
+                        composable("boveda") { BovedaScreen() }
                         composable("folder/{folder}") { entry ->
                             val folder = entry.arguments?.getString("folder").orEmpty()
                             Page {

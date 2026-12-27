@@ -1,12 +1,18 @@
 package com.cinta.app.ui
 
+import android.app.Activity
+import android.app.RecoverableSecurityException
 import android.content.*
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.view.WindowManager
 import androidx.activity.compose.*
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.foundation.*
@@ -38,6 +44,7 @@ import com.cinta.app.data.*
 import com.cinta.app.domain.*
 import com.cinta.app.offline.*
 import com.cinta.app.player.*
+import com.cinta.app.vault.*
 import java.io.File
 import kotlin.math.*
 import kotlinx.coroutines.*
@@ -80,6 +87,14 @@ fun PlayerScreen(item: Item, at: Long) {
     var captionsOn by remember { mutableStateOf(true) }
     var interaction by remember { mutableIntStateOf(0) }
     var error by remember { mutableStateOf(false) }
+    var moveBusy by remember { mutableStateOf(false) }
+    var showVaultAuth by remember { mutableStateOf(false) }
+    var moveProgress by remember { mutableFloatStateOf(0f) }
+    var awaitingDelete by remember { mutableStateOf<VaultVideo?>(null) }
+    var deleteNeedsRetry by remember { mutableStateOf(false) }
+    var deleteResult by remember { mutableStateOf<Int?>(null) }
+    var writeGranted by remember { mutableStateOf<Boolean?>(null) }
+    var resumeAfterCancel by remember { mutableStateOf(false) }
     fun reset() {
         interaction++
     }
@@ -190,6 +205,258 @@ fun PlayerScreen(item: Item, at: Long) {
         }
     }
     val scope = rememberCoroutineScope()
+    val deleteLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
+            res -> deleteResult = res.resultCode
+        }
+    val legacyWriteLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            writeGranted = granted
+        }
+
+    fun resumeAfterFailedMove() {
+        if (
+            resumeAfterCancel &&
+                VaultManager.isForeground() &&
+                p.currentMediaItem?.mediaId == item.id
+        ) {
+            runCatching { p.play() }
+        }
+        resumeAfterCancel = false
+    }
+
+    fun failMove(video: VaultVideo?, reason: String) {
+        scope.launch {
+            if (video != null) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        VaultManager.withStore(a) { it.rollbackVideo(video.id) }
+                    }
+                }
+            }
+            withContext(Dispatchers.Main) {
+                awaitingDelete = null
+                moveBusy = false
+                deleteNeedsRetry = false
+                VaultManager.endPendingSave()
+                VaultManager.lock()
+                vm.message(reason)
+            }
+            resumeAfterFailedMove()
+        }
+    }
+
+    fun finishMove(video: VaultVideo) {
+        scope.launch {
+            withContext(NonCancellable) {
+                var pendingCleared = false
+                withContext(Dispatchers.IO) {
+                    pendingCleared =
+                        runCatching {
+                            VaultManager.withStore(a) { it.markPendingCleared(video.id) }
+                        }.isSuccess
+                    runCatching { VaultManager.purgeCintaEntry(vm.app, item.id, item.source) }
+                }
+                withContext(Dispatchers.Main) {
+                    awaitingDelete = null
+                    moveBusy = false
+                    resumeAfterCancel = false
+                    runCatching {
+                        p.stop()
+                        p.clearMediaItems()
+                    }
+                    SessionState.audio.value = false
+                    SessionState.visible = false
+                    VaultManager.endPendingSave()
+                    VaultManager.lock()
+                    vm.message(
+                        if (pendingCleared) "Video movido a la bóveda"
+                        else "Video guardado en la bóveda"
+                    )
+                    n.popBackStack()
+                }
+            }
+            vm.scan()
+        }
+    }
+
+    fun deleteDirect() {
+        val video = awaitingDelete ?: return
+        scope.launch {
+            try {
+                val deleted =
+                    withContext(Dispatchers.IO) {
+                        val rows =
+                            a.contentResolver.delete(Uri.parse(item.source), null, null)
+                        // Si ya no existe el original, la copia en la bóveda es la única.
+                        rows > 0 || !VaultManager.sourceExists(a, item.source)
+                    }
+                withContext(Dispatchers.Main) {
+                    if (deleted) deleteResult = Activity.RESULT_OK
+                    else failMove(video, "No se pudo eliminar el original; se conservó")
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    if (Build.VERSION.SDK_INT == 29 && e is RecoverableSecurityException) {
+                        deleteNeedsRetry = true
+                        try {
+                            deleteLauncher.launch(
+                                IntentSenderRequest.Builder(e.userAction.actionIntent.intentSender)
+                                    .build()
+                            )
+                        } catch (t: Throwable) {
+                            deleteNeedsRetry = false
+                            failMove(video, "No se pudo pedir permiso para borrar el original")
+                        }
+                    } else {
+                        failMove(video, "No se pudo eliminar el original; se conservó")
+                    }
+                }
+            }
+        }
+    }
+
+    fun startOriginalDelete() {
+        val video = awaitingDelete ?: return
+        val uri = Uri.parse(item.source)
+        when {
+            Build.VERSION.SDK_INT >= 30 -> {
+                try {
+                    val sender =
+                        MediaStore.createDeleteRequest(a.contentResolver, listOf(uri)).intentSender
+                    deleteNeedsRetry = false
+                    deleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                } catch (e: Exception) {
+                    failMove(video, "No se pudo pedir permiso para borrar el original")
+                }
+            }
+            Build.VERSION.SDK_INT == 29 -> {
+                deleteNeedsRetry = false
+                deleteDirect()
+            }
+            else -> {
+                if (
+                    a.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                        PackageManager.PERMISSION_GRANTED
+                ) {
+                    deleteNeedsRetry = false
+                    deleteDirect()
+                } else {
+                    deleteNeedsRetry = false
+                    legacyWriteLauncher.launch(
+                        android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                    )
+                }
+            }
+        }
+    }
+
+    fun beginCopy() {
+        if (moveBusy) return
+        val uri = Uri.parse(item.source)
+        moveBusy = true
+        moveProgress = 0f
+        awaitingDelete = null
+        deleteNeedsRetry = false
+        deleteResult = null
+        writeGranted = null
+        resumeAfterCancel = p.isPlaying
+        runCatching { p.pause() }
+        VaultManager.beginPendingSave()
+        scope.launch {
+            var committed: VaultVideo? = null
+            try {
+                val video =
+                    VaultManager.stageAndCommit(
+                        app = vm.app,
+                        uri = uri,
+                        title = item.title,
+                        duration = item.duration,
+                        width = item.width,
+                        height = item.height,
+                    ) { done ->
+                        val total = item.size
+                        moveProgress =
+                            if (total > 0) {
+                                (done.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                            } else 0f
+                    }
+                committed = video
+                withContext(Dispatchers.Main) {
+                    awaitingDelete = video
+                    moveProgress = 1f
+                    startOriginalDelete()
+                }
+            } catch (e: CancellationException) {
+                withContext(NonCancellable) {
+                    val done = committed
+                    if (done != null) {
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                VaultManager.withStore(a) { it.rollbackVideo(done.id) }
+                            }
+                        }
+                        awaitingDelete = null
+                    }
+                    moveBusy = false
+                    VaultManager.endPendingSave()
+                    if (done != null) VaultManager.lock()
+                }
+                throw e
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    awaitingDelete = committed
+                    failMove(
+                        committed,
+                        e.message?.takeIf { it.isNotBlank() }
+                            ?: "No se pudo guardar en la bóveda",
+                    )
+                }
+            }
+        }
+    }
+
+    fun requestMove() {
+        if (moveBusy) return
+        runCatching { VaultManager.refresh(a) }
+        if (VaultManager.isUnlocked()) {
+            beginCopy()
+        } else {
+            VaultManager.touch()
+            showVaultAuth = true
+        }
+    }
+
+    val moveGesture = rememberUpdatedState(newValue = { requestMove() })
+
+    LaunchedEffect(deleteResult) {
+        val result = deleteResult ?: return@LaunchedEffect
+        deleteResult = null
+        val video = awaitingDelete ?: return@LaunchedEffect
+        when {
+            result == Activity.RESULT_OK && deleteNeedsRetry -> {
+                deleteNeedsRetry = false
+                deleteDirect()
+            }
+            result == Activity.RESULT_OK -> finishMove(video)
+            else -> failMove(video, "Se canceló el borrado del original; no se movió")
+        }
+    }
+    LaunchedEffect(writeGranted) {
+        val granted = writeGranted ?: return@LaunchedEffect
+        writeGranted = null
+        if (awaitingDelete == null) return@LaunchedEffect
+        if (granted) deleteDirect()
+        else failMove(awaitingDelete, "Permiso de escritura necesario; no se movió")
+    }
+
+    DisposableEffect(showVaultAuth) {
+        if (showVaultAuth) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose {
+            if (showVaultAuth) window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
     fun subtitle(uri: Uri?, offset: Long) {
         scope.launch {
             try {
@@ -305,13 +572,42 @@ fun PlayerScreen(item: Item, at: Long) {
                             awaitEachGesture {
                                 awaitFirstDown(requireUnconsumed = false)
                                 var scale = 1f
+                                var fourStart: Float? = null
+                                var fourTriggered = false
+                                fun spanOf(event: PointerEvent): Float {
+                                    val pts = event.changes.filter { it.pressed }.map { it.position }
+                                    if (pts.size < 4) return 0f
+                                    val cx = pts.sumOf { it.x.toDouble() } / pts.size
+                                    val cy = pts.sumOf { it.y.toDouble() } / pts.size
+                                    var acc = 0.0
+                                    for (pt in pts) {
+                                        val dx = pt.x - cx
+                                        val dy = pt.y - cy
+                                        acc += dx * dx + dy * dy
+                                    }
+                                    return sqrt(acc).toFloat()
+                                }
                                 do {
                                     val event = awaitPointerEvent(PointerEventPass.Initial)
-                                    if (event.changes.size > 1) {
-                                        scale *= event.calculateZoom()
-                                        if (scale > 1.12f) aspect = 1
-                                        else if (scale < .88f) aspect = 0
+                                    val pressed = event.changes.count { it.pressed }
+                                    if (pressed >= 4) {
+                                        val span = spanOf(event)
+                                        val start = fourStart
+                                        if (start == null) {
+                                            if (span > 0f) fourStart = span
+                                        } else if (!fourTriggered && span > start * 1.35f) {
+                                            fourTriggered = true
+                                            moveGesture.value()
+                                        }
                                         event.changes.forEach { it.consume() }
+                                    } else {
+                                        fourStart = null
+                                        if (pressed > 1) {
+                                            scale *= event.calculateZoom()
+                                            if (scale > 1.12f) aspect = 1
+                                            else if (scale < .88f) aspect = 0
+                                            event.changes.forEach { it.consume() }
+                                        }
                                     }
                                 } while (event.changes.any { it.pressed })
                             }
@@ -490,6 +786,49 @@ fun PlayerScreen(item: Item, at: Long) {
                         .padding(12.dp),
                 )
         }
+        if (moveBusy) {
+            val waiting = awaitingDelete != null
+            Box(
+                Modifier.fillMaxSize()
+                    .background(Color.Black.copy(alpha = .72f))
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                awaitPointerEvent(PointerEventPass.Initial).changes.forEach {
+                                    it.consume()
+                                }
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Text(
+                        if (waiting) "Confirmando borrado del original…"
+                        else "Guardando en la bóveda…"
+                    )
+                    LinearProgressIndicator(
+                        progress = { if (waiting) 1f else moveProgress },
+                        Modifier.width(220.dp),
+                    )
+                    if (!waiting) Meta("${(moveProgress * 100).roundToInt()} %")
+                }
+            }
+        }
+    }
+
+    if (showVaultAuth) {
+        VaultAuthDialog(
+            onDismiss = { showVaultAuth = false },
+            onUnlocked = {
+                showVaultAuth = false
+                VaultManager.touch()
+                beginCopy()
+            },
+        )
     }
 
     if (panel) {

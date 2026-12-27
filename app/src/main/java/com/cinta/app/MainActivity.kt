@@ -5,20 +5,21 @@ import android.content.*
 import android.content.res.Configuration
 import android.os.Bundle
 import android.util.Rational
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.runtime.*
 import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import androidx.media3.session.*
 import com.cinta.app.data.*
 import com.cinta.app.player.*
 import com.cinta.app.ui.*
+import com.cinta.app.vault.VaultManager
 import dagger.hilt.android.AndroidEntryPoint
 
 @AndroidEntryPoint
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     val model by viewModels<Model>()
     var share by mutableStateOf<String?>(null)
     var resumeId by mutableStateOf<String?>(null)
@@ -28,9 +29,25 @@ class MainActivity : ComponentActivity() {
         MediaController.Builder(this, SessionToken(this, ComponentName(this, Playback::class.java)))
             .buildAsync()
     }
+    private val screenReceiver =
+        object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == Intent.ACTION_SCREEN_OFF) VaultManager.onScreenOff()
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) VaultManager.resetForRecreation()
+        VaultManager.init(this)
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                screenReceiver,
+                IntentFilter(Intent.ACTION_SCREEN_OFF),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }
         enableEdgeToEdge()
         future.addListener(
             {
@@ -90,12 +107,19 @@ class MainActivity : ComponentActivity() {
         pip = inPip
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (!isChangingConfigurations) VaultManager.onAppForeground()
+    }
+
     override fun onStop() {
         if (!SessionState.audio.value && !isChangingConfigurations) controller?.pause()
+        if (!isChangingConfigurations) VaultManager.onAppBackground()
         super.onStop()
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(screenReceiver) }
         MediaController.releaseFuture(future)
         super.onDestroy()
     }

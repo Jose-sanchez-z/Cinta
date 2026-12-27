@@ -92,7 +92,17 @@ fun Settings() {
             }
             TextButton({ n.navigate("storage") }) { Text("Administrar almacenamiento") }
         }
-        Meta("Cinta · ${BuildConfig.VERSION_NAME} · Sin publicidad")
+        // Acceso secreto: 7 toques sobre la versión
+        var taps by remember { mutableIntStateOf(0) }
+        Box(Modifier.clickable {
+            taps++
+            if (taps >= 7) {
+                taps = 0
+                n.navigate("boveda")
+            }
+        }) {
+            Meta("Cinta · ${BuildConfig.VERSION_NAME} · Sin publicidad")
+        }
         Spacer(Modifier.height(24.dp))
     }
     if (edit) Input("Paquete de Folio", p[folio].orEmpty(), { edit = false }) { vm.pref(folio, it) }

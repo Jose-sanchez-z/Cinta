@@ -90,6 +90,8 @@ abstract class Library {
 
     @Query("DELETE FROM Item WHERE id=:id") abstract suspend fun delete(id: String)
 
+    @Query("DELETE FROM Note WHERE item=:id") abstract suspend fun removeNotes(id: String)
+
     @Query("DELETE FROM Document WHERE item=:id") abstract suspend fun unindex(id: String)
 
     @Insert abstract suspend fun index(document: Document)
@@ -122,6 +124,7 @@ abstract class Library {
 
     @Transaction
     open suspend fun drop(id: String) {
+        removeNotes(id)
         unindex(id)
         delete(id)
     }
