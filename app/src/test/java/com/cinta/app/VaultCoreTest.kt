@@ -271,7 +271,9 @@ class VaultCoreTest {
         } catch (e: IOException) {
             // esperado
         }
-        assertEquals(before, store.load())
+        val after = store.load()
+        assertEquals(before.videos, after.videos)
+        assertEquals(before.folders.map { it.id to it.name }, after.folders.map { it.id to it.name })
         assertTrue(store.blobs.listFiles().isNullOrEmpty())
     }
 

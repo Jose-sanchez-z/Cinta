@@ -60,8 +60,45 @@ val nav: NavHostController
 @Composable
 fun bytes(n: Long) = android.text.format.Formatter.formatFileSize(LocalContext.current, n)
 
-fun NavHostController.show(item: Item, at: Long = -1) {
+/** Orden de la lista desde la que se abrió el reproductor, para cambiar de video. */
+object PlayQueue {
+    var ids: List<String> = emptyList()
+
+    fun set(items: List<Item>) {
+        ids = items.filter { it.video }.map { it.id }
+    }
+
+    fun clear() {
+        ids = emptyList()
+    }
+}
+
+fun NavHostController.show(item: Item, at: Long = -1, queue: List<Item>? = null) {
+    if (queue != null) PlayQueue.set(queue) else PlayQueue.clear()
     navigate("item/${item.id}/$at")
+}
+
+@Composable
+fun SortButton(value: Int?, change: (Int) -> Unit) {
+    val current = SortOrder.of(value)
+    var open by remember { mutableStateOf(false) }
+    Box {
+        TextButton({ open = true }) {
+            Text(current.label)
+            Icon(Icons.Rounded.KeyboardArrowDown, null)
+        }
+        DropdownMenu(open, { open = false }) {
+            SortOrder.entries.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(if (option == current) "✓ ${option.label}" else option.label) },
+                    onClick = {
+                        open = false
+                        change(option.value)
+                    },
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -289,12 +326,13 @@ fun Thumbnail(item: Item, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun CardItem(item: Item, large: Boolean = false) {
+fun CardItem(item: Item, large: Boolean = false, queue: List<Item>? = null) {
     val n = nav
     val vm = model
     var menu by remember { mutableStateOf(false) }
     val open = {
-        if (item.video && !item.available) vm.message("Archivo no disponible") else n.show(item)
+        if (item.video && !item.available) vm.message("Archivo no disponible")
+        else n.show(item, queue = queue)
     }
     Column(
         Modifier.fillMaxWidth()

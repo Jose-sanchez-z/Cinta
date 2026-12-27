@@ -24,6 +24,7 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.text.font.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import androidx.datastore.preferences.core.Preferences
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.compose.*
@@ -144,16 +145,20 @@ fun CintaUI(a: MainActivity) {
                             val folder = entry.arguments?.getString("folder").orEmpty()
                             Page {
                                 Header(folder.substringAfterLast('/'))
+                                val folderSort = SortOrder.of(prefs[sortFolders])
                                 val list =
-                                    videos
-                                        .filter { it.folder == folder }
-                                        .sortedBy { natural(it.title) }
+                                    remember(videos, folder, folderSort) {
+                                        sortItems(
+                                            videos.filter { it.folder == folder },
+                                            folderSort,
+                                        )
+                                    }
                                 val next = list.firstOrNull { !it.done }
                                 if (next != null)
-                                    TextButton({ n.show(next) }) {
+                                    TextButton({ n.show(next, queue = list) }) {
                                         Text("Continuar · ${next.title}", maxLines = 1)
                                     }
-                                LibraryList(list, 1)
+                                LibraryList(list, 1, sortFolders)
                             }
                         }
                         composable("item/{id}/{at}") { entry ->
@@ -181,7 +186,7 @@ fun CintaUI(a: MainActivity) {
                             .find { it.id == a.resumeId }
                             ?.let {
                                 a.resumeId = null
-                                n.show(it)
+                                n.show(it, queue = videos)
                             }
                     }
                 }
@@ -276,7 +281,7 @@ fun Root(
                 videos
                     .firstOrNull { it.id == SessionState.current }
                     ?.let { active ->
-                        Tile(Modifier.fillMaxWidth(), { n.show(active) }) {
+                        Tile(Modifier.fillMaxWidth(), { n.show(active, queue = videos) }) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Rounded.Headphones, "Solo audio", tint = accent)
                                 Text(
@@ -301,8 +306,8 @@ fun Root(
             states.SaveableStateProvider(tab) {
                 when (tab) {
                     0 -> Home(videos, vault) { a.share = "" }
-                    1 -> LibraryList(videos, 1)
-                    2 -> LibraryList(vault, 2)
+                    1 -> LibraryList(videos, 1, sortVideos)
+                    2 -> LibraryList(vault, 2, sortSaved)
                     3 -> Folders(videos)
                     4 -> SectionsScreen(allowed)
                 }
@@ -353,22 +358,22 @@ fun Home(videos: List<Item>, vault: List<Item>, add: () -> Unit) {
         sections.forEach { (title, list) ->
             if (list.isNotEmpty()) {
                 item { Label(title) }
-                items(list.take(if (title.startsWith("Continuar")) 1 else 5)) {
-                    CardItem(it, title.startsWith("Continuar"))
-                }
+                val shown = list.take(if (title.startsWith("Continuar")) 1 else 5)
+                items(shown) { CardItem(it, title.startsWith("Continuar"), shown) }
             }
         }
     }
 }
 
 @Composable
-fun LibraryList(list: List<Item>, tab: Int) {
+fun LibraryList(list: List<Item>, tab: Int, sortKey: Preferences.Key<Int>) {
     val vm = model
     val chips =
         if (tab == 1) listOf("Todos", "Por ver", "En progreso", "Vistos", "Favoritos")
         else listOf("Todos", "Artículos", "Repos", "Favoritos")
     var filter by rememberSaveable { mutableIntStateOf(0) }
-    val sort = prefs[order] ?: 0
+    val sortCode = prefs[sortKey]
+    val sort = SortOrder.of(sortCode)
     val grid = tab == 1 && prefs[layout] != true
     Options { chips.forEachIndexed { i, s -> Choice(s, filter == i) { filter = i } } }
     val filtered =
@@ -385,25 +390,20 @@ fun LibraryList(list: List<Item>, tab: Int) {
                         else -> true
                     }
                 }
-            when (sort) {
-                1 -> rows.sortedBy { natural(it.title) }
-                2 -> rows.sortedByDescending { it.duration }
-                3 -> rows.sortedByDescending { it.size }
-                4 -> rows.sortedByDescending { it.opened }
-                else -> if (tab == 1) rows.sortedByDescending { it.modified } else rows
-            }
+            sortItems(rows, sort)
         }
-    if (tab == 1)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Meta("${filtered.size} videos · ${bytes(filtered.sumOf{it.size})}")
-            Spacer(Modifier.weight(1f))
-            TextButton({ vm.pref(order, (sort + 1) % 5) }) {
-                Text(listOf("Fecha", "Nombre", "Duración", "Tamaño", "Recientes")[sort])
-            }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Meta(
+            if (tab == 1) "${filtered.size} videos · ${bytes(filtered.sumOf{it.size})}"
+            else "${filtered.size} guardados"
+        )
+        Spacer(Modifier.weight(1f))
+        SortButton(sortCode) { vm.pref(sortKey, it) }
+        if (tab == 1)
             Action(if (grid) Icons.Rounded.ViewList else Icons.Rounded.GridView, "Cambiar vista") {
                 vm.pref(layout, grid)
             }
-        }
+    }
     if (filtered.isEmpty())
         Empty(
             icons[tab],
@@ -417,7 +417,7 @@ fun LibraryList(list: List<Item>, tab: Int) {
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(top = 8.dp, bottom = 90.dp),
     ) {
-        items(filtered, key = { it.id }) { CardItem(it, grid) }
+        items(filtered, key = { it.id }) { CardItem(it, grid, filtered) }
     }
 }
 
@@ -426,8 +426,17 @@ fun Folders(videos: List<Item>) {
     val vm = model
     val n = nav
     val excluded = prefs[hidden].orEmpty()
-    val groups = videos.groupBy { it.folder }.toSortedMap()
+    val sortCode = prefs[sortFolders]
+    val sort = SortOrder.of(sortCode)
+    val groups = remember(videos, sort) { sortFolderGroups(videos.groupBy { it.folder }, sort) }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Meta("${groups.size} carpetas")
+                Spacer(Modifier.weight(1f))
+                SortButton(sortCode) { vm.pref(sortFolders, it) }
+            }
+        }
         if (groups.isEmpty())
             item {
                 Empty(
@@ -511,12 +520,16 @@ fun Search() {
                 }
             items(matching) { note ->
                 val item = all.first { it.id == note.item }
-                Tile(Modifier.fillMaxWidth(), { n.show(item, if (item.video) note.time else -1) }) {
+                val queue = if (hits.any { it.id == item.id }) hits else all
+                Tile(
+                    Modifier.fillMaxWidth(),
+                    { n.show(item, if (item.video) note.time else -1, queue) },
+                ) {
                     Meta(item.title + " · " + if (item.video) clock(note.time) else "Resaltado")
                     Text(note.text)
                 }
             }
-            items(hits) { CardItem(it) }
+            items(hits) { CardItem(it, queue = hits) }
         }
     }
 }

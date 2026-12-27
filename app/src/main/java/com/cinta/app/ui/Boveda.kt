@@ -13,6 +13,8 @@ import androidx.annotation.OptIn
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -21,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -38,12 +41,16 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
 import com.cinta.app.MainActivity
 import com.cinta.app.data.Item
+import com.cinta.app.data.SortOrder
+import com.cinta.app.data.sortVault
+import com.cinta.app.data.sortVaultVideos
 import com.cinta.app.domain.clock
 import com.cinta.app.vault.*
 import java.io.File
@@ -52,6 +59,7 @@ import java.util.Date
 import java.util.Locale
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
+import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -439,6 +447,7 @@ private fun Files() {
     var folderId by remember { mutableStateOf<String?>(null) }
     var version by remember { mutableIntStateOf(0) }
     var playing by remember { mutableStateOf<VaultVideo?>(null) }
+    var playList by remember { mutableStateOf<List<VaultVideo>>(emptyList()) }
     var menuFor by remember { mutableStateOf<VaultVideo?>(null) }
     var moveFor by remember { mutableStateOf<VaultVideo?>(null) }
     var deleteVideoFor by remember { mutableStateOf<VaultVideo?>(null) }
@@ -534,8 +543,7 @@ private fun Files() {
 
     val video = playing
     if (video != null) {
-        BackHandler { playing = null }
-        VaultPlayer(video) { playing = null }
+        VaultPlayer(video, playList, onBack = { playing = null })
         return
     }
 
@@ -655,8 +663,22 @@ private fun Files() {
                 }
             }
         } else {
-            val current = currentManifest.videos.filter { it.folderId == folderId }
-                .sortedByDescending { it.addedAt }
+            val vaultSort = SortOrder.of(prefs[sortVault])
+            val current =
+                remember(currentManifest, folderId, vaultSort) {
+                    sortVaultVideos(
+                        currentManifest.videos.filter { it.folderId == folderId },
+                        vaultSort,
+                    )
+                }
+            Row(
+                Modifier.fillMaxWidth().padding(top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Meta("${current.size} videos")
+                Spacer(Modifier.weight(1f))
+                SortButton(prefs[sortVault]) { vm.pref(sortVault, it) }
+            }
             if (current.isEmpty()) {
                 Empty(
                     Icons.Rounded.Movie,
@@ -665,14 +687,17 @@ private fun Files() {
                 )
             } else {
                 LazyColumn(
-                    Modifier.fillMaxSize().padding(horizontal = 16.dp),
+                    Modifier.fillMaxWidth().weight(1f).padding(horizontal = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
                 ) {
                     items(current, key = { it.id }) { item ->
                         Row(
                             Modifier.fillMaxWidth()
-                                .clickable { playing = item }
+                                .clickable {
+                                    playList = current
+                                    playing = item
+                                }
                                 .padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -841,13 +866,54 @@ private fun Files() {
 
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
-private fun VaultPlayer(video: VaultVideo, onBack: () -> Unit) {
+private fun VaultPlayer(
+    initial: VaultVideo,
+    playlist: List<VaultVideo>,
+    onBack: () -> Unit,
+) {
     val ctx = LocalContext.current
-    val key = remember(video.id) { VaultManager.keySnapshot() ?: ByteArray(0) }
-    val exo = remember(video.id) { ExoPlayer.Builder(ctx).build() }
-    DisposableEffect(video.id) {
-        val file =
-            File(File(VaultManager.vaultRoot(ctx), "blobs"), File(video.blob).name)
+    val videos =
+        remember(initial.id, playlist) {
+            val source = if (playlist.any { it.id == initial.id }) playlist else listOf(initial)
+            source.distinctBy { it.id }
+        }
+    val startIndex = videos.indexOfFirst { it.id == initial.id }.coerceAtLeast(0)
+    var index by rememberSaveable(initial.id) { mutableIntStateOf(startIndex) }
+    val video = videos.getOrNull(index) ?: videos.firstOrNull() ?: initial
+    val key = remember { VaultManager.keySnapshot() ?: ByteArray(0) }
+    val exo = remember { ExoPlayer.Builder(ctx).build() }
+    var pos by remember { mutableLongStateOf(0L) }
+    var duration by remember { mutableLongStateOf(video.duration) }
+    var playing by remember { mutableStateOf(false) }
+    var controls by remember { mutableStateOf(true) }
+    var seek by remember { mutableStateOf<Long?>(null) }
+    var message by remember { mutableStateOf("") }
+
+    fun step(delta: Int) {
+        val target = index + delta
+        if (target !in videos.indices) {
+            message = if (delta > 0) "Último video" else "Primer video"
+            return
+        }
+        seek = null
+        message = ""
+        index = target
+        controls = true
+    }
+
+    BackHandler {
+        VaultManager.touch()
+        onBack()
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching { exo.release() }
+            key.fill(0)
+            VaultManager.touch()
+        }
+    }
+    LaunchedEffect(video.id) {
+        val file = File(File(VaultManager.vaultRoot(ctx), "blobs"), File(video.blob).name)
         val factory = VaultDataSourceFactory(file, key)
         val source =
             ProgressiveMediaSource.Factory(factory)
@@ -857,19 +923,34 @@ private fun VaultPlayer(video: VaultVideo, onBack: () -> Unit) {
                         .setMimeType(video.mime)
                         .build()
                 )
+        pos = 0L
+        duration = video.duration
+        seek = null
         exo.setMediaSource(source)
         exo.prepare()
         exo.playWhenReady = true
+        controls = true
         VaultManager.touch()
-        onDispose {
-            runCatching { exo.release() }
-            key.fill(0)
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            pos = exo.currentPosition.coerceAtLeast(0L)
+            if (exo.duration > 0) duration = exo.duration
+            playing = exo.isPlaying
+            VaultManager.touch()
+            delay(500)
         }
     }
-    LaunchedEffect(video.id) {
-        while (true) {
-            if (exo.isPlaying) VaultManager.touch()
-            delay(1000)
+    LaunchedEffect(controls, playing, seek) {
+        if (controls && playing && seek == null) {
+            delay(3000)
+            controls = false
+        }
+    }
+    LaunchedEffect(message) {
+        if (message.isNotBlank()) {
+            delay(1200)
+            message = ""
         }
     }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -877,24 +958,131 @@ private fun VaultPlayer(video: VaultVideo, onBack: () -> Unit) {
             factory = { c ->
                 PlayerView(c).apply {
                     player = exo
-                    useController = true
+                    useController = false
                 }
             },
+            update = { it.player = exo },
             modifier = Modifier.fillMaxSize(),
+            onRelease = { it.player = null },
+        )
+        Box(
+            Modifier.fillMaxSize()
+                .pointerInput(index) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val startX = down.position.x
+                        val startY = down.position.y
+                        var lastX = startX
+                        var lastY = startY
+                        var multi = false
+                        var dragging = false
+                        var finished = false
+                        val slop = viewConfiguration.touchSlop
+                        val threshold = maxOf(72.dp.toPx(), size.width * 0.16f)
+                        while (!finished) {
+                            val event = awaitPointerEvent()
+                            if (event.changes.count { it.pressed } > 1) multi = true
+                            val change = event.changes.firstOrNull { it.id == down.id }
+                            if (change == null) {
+                                finished = true
+                                break
+                            }
+                            lastX = change.position.x
+                            lastY = change.position.y
+                            if (change.pressed) {
+                                val dx = lastX - startX
+                                val dy = lastY - startY
+                                if (!multi && !dragging && abs(dx) > slop && abs(dx) > abs(dy)) {
+                                    dragging = true
+                                }
+                                if (dragging) change.consume()
+                            } else {
+                                change.consume()
+                                finished = true
+                            }
+                        }
+                        val dx = lastX - startX
+                        val dy = lastY - startY
+                        if (!multi) {
+                            if (dragging || abs(dx) >= threshold) {
+                                if (
+                                    abs(dx) >= threshold && abs(dx) > abs(dy) * 1.5f
+                                ) {
+                                    step(if (dx < 0f) 1 else -1)
+                                }
+                            } else if (abs(dx) < slop && abs(dy) < slop) {
+                                controls = !controls
+                            }
+                        }
+                    }
+                }
         )
         Row(
             Modifier.align(Alignment.TopStart)
+                .fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.45f))
                 .safeDrawingPadding()
-                .padding(8.dp)
-                .background(Color.Black.copy(alpha = 0.45f), round),
+                .padding(start = 4.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Action(Icons.Rounded.ArrowBack, "Volver") { onBack() }
+            Action(Icons.Rounded.ArrowBack, "Volver") {
+                VaultManager.touch()
+                onBack()
+            }
             Text(
                 video.name,
-                Modifier.weight(1f).padding(end = 12.dp),
+                Modifier.weight(1f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (controls) {
+            Column(
+                Modifier.align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .safeDrawingPadding()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    FilledIconButton(
+                        {
+                            if (exo.isPlaying) exo.pause()
+                            else {
+                                if (exo.playbackState == Player.STATE_ENDED) exo.seekTo(0)
+                                exo.play()
+                            }
+                        },
+                        Modifier.size(42.dp),
+                    ) {
+                        Icon(
+                            if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            "Reproducir o pausar",
+                        )
+                    }
+                    Text(clock(seek ?: pos), fontSize = 12.sp)
+                    Slider(
+                        (seek ?: pos)
+                            .toFloat()
+                            .coerceIn(0f, duration.coerceAtLeast(1L).toFloat()),
+                        { seek = it.toLong() },
+                        Modifier.weight(1f).padding(horizontal = 8.dp),
+                        valueRange = 0f..duration.coerceAtLeast(1L).toFloat(),
+                        onValueChangeFinished = {
+                            seek?.let { exo.seekTo(it) }
+                            seek = null
+                        },
+                    )
+                    Text(clock(duration), fontSize = 12.sp)
+                }
+            }
+        }
+        if (message.isNotBlank()) {
+            Text(
+                message,
+                Modifier.align(Alignment.Center)
+                    .background(high, round)
+                    .padding(12.dp),
             )
         }
     }

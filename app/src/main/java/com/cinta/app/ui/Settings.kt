@@ -168,7 +168,7 @@ fun Storage() {
                 }
             }
         }
-        items(all, key = { it.id }) { CardItem(it) }
+        items(all, key = { it.id }) { CardItem(it, queue = all) }
     }
     if (clean)
         Confirm(

@@ -57,21 +57,34 @@ private fun MediaController.disable(type: Int, off: Boolean) {
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun PlayerScreen(item: Item, at: Long) {
+fun PlayerScreen(initial: Item, at: Long) {
     val a = host
     val p = a.controller ?: return
     val vm = model
     val n = nav
     val config = prefs
-    val next =
-        LocalItems.current
-            .filter { it.video && it.folder == item.folder }
-            .sortedBy { natural(it.title) }
-            .dropWhile { it.id != item.id }
-            .getOrNull(1)
+    val liveVideos = LocalItems.current.filter { it.video }
+    var currentId by rememberSaveable { mutableStateOf(initial.id) }
+    var snapshot by remember { mutableStateOf(initial) }
+    val found = liveVideos.firstOrNull { it.id == currentId }
+    LaunchedEffect(found) {
+        if (found != null) snapshot = found
+    }
+    val item = found ?: snapshot
+    val sortMode = SortOrder.of(config[sortVideos])
+    val playlist =
+        remember(liveVideos, currentId, sortMode, item.id) {
+            val byId = liveVideos.associateBy { it.id }
+            val queued = PlayQueue.ids.mapNotNull { byId[it] }
+            val base =
+                if (queued.any { it.id == currentId }) queued
+                else sortItems(liveVideos.filter { it.folder == item.folder }, sortMode)
+            if (base.any { it.id == item.id }) base else base + item
+        }
     val sound = a.getSystemService(AudioManager::class.java)
     val audio by SessionState.audio.collectAsStateWithLifecycle()
     val ab by SessionState.loop.collectAsStateWithLifecycle()
+    var resumeAt by rememberSaveable { mutableLongStateOf(at) }
     var start by remember { mutableStateOf<Long?>(null) }
     var visible by remember { mutableStateOf(true) }
     var locked by rememberSaveable { mutableStateOf(false) }
@@ -95,6 +108,7 @@ fun PlayerScreen(item: Item, at: Long) {
     var deleteResult by remember { mutableStateOf<Int?>(null) }
     var writeGranted by remember { mutableStateOf<Boolean?>(null) }
     var resumeAfterCancel by remember { mutableStateOf(false) }
+    val savedPositions = remember { mutableStateMapOf<String, Long>() }
     fun reset() {
         interaction++
     }
@@ -107,23 +121,64 @@ fun PlayerScreen(item: Item, at: Long) {
         p.disable(C.TRACK_TYPE_VIDEO, value)
         if (value) p.play()
     }
+    fun saveProgress(target: Item, position: Long, dur: Long) {
+        vm.app.io.launch { vm.db.save(target.id, position, percent(position, dur)) }
+    }
+    fun switchTo(target: Item) {
+        if (moveBusy || showVaultAuth) return
+        if (target.id == item.id) return
+        val last = p.currentPosition.coerceAtLeast(0L)
+        val dur = if (duration > 0) duration else item.duration
+        savedPositions[item.id] = last
+        saveProgress(item, last, dur)
+        SessionState.loop.value = null
+        start = null
+        seek = null
+        error = false
+        panel = false
+        interaction++
+        visible = true
+        currentId = target.id
+        pos = savedPositions[target.id] ?: if (target.done) 0 else target.position
+        duration = target.duration
+        vm.io { vm.db.open(target.id) }
+    }
+    fun step(delta: Int) {
+        if (locked || moveBusy || showVaultAuth) return
+        val index = playlist.indexOfFirst { it.id == item.id }
+        val target = playlist.getOrNull(index + delta)
+        if (target == null) {
+            message = if (delta > 0) "Último video" else "Primer video"
+            interaction++
+            return
+        }
+        switchTo(target)
+    }
     fun back() {
         when {
-            locked -> message = "Mantén pulsado el candado para desbloquear"
             panel -> panel = false
-            visible -> visible = false
+            moveBusy -> Unit
             else -> n.popBackStack()
         }
     }
     BackHandler { back() }
     val window = a.window
-    DisposableEffect(item.id, p) {
+    DisposableEffect(Unit) {
         SessionState.visible = true
         val brightness = window.attributes.screenBrightness
         val bars = WindowCompat.getInsetsController(window, window.decorView)
         bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         bars.hide(WindowInsetsCompat.Type.systemBars())
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose {
+            SessionState.visible = false
+            window.attributes = window.attributes.apply { screenBrightness = brightness }
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            bars.show(WindowInsetsCompat.Type.systemBars())
+            a.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+    DisposableEffect(item.id, p) {
         val listener =
             object : Player.Listener {
                 override fun onPlayerError(e: PlaybackException) {
@@ -132,37 +187,42 @@ fun PlayerScreen(item: Item, at: Long) {
                 }
             }
         p.addListener(listener)
+        val startPosition = resumeAt
         if (p.currentMediaItem?.mediaId != item.id) {
             mode(false)
             SessionState.loop.value = null
             p.disable(C.TRACK_TYPE_TEXT, false)
-            p.setMediaItem(
-                media(vm.app, item),
-                if (at >= 0) at else if (item.done) 0 else item.position,
-            )
+            val position =
+                if (startPosition >= 0) startPosition
+                else savedPositions[item.id] ?: if (item.done) 0 else item.position
+            p.setMediaItem(media(vm.app, item), position)
         } else {
-            if (at >= 0) jump(at)
+            if (startPosition >= 0) jump(startPosition)
             p.disable(C.TRACK_TYPE_VIDEO, SessionState.audio.value)
         }
+        resumeAt = -1L
         p.prepare()
         p.play()
         onDispose {
             p.removeListener(listener)
-            SessionState.visible = false
-            window.attributes = window.attributes.apply { screenBrightness = brightness }
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            bars.show(WindowInsetsCompat.Type.systemBars())
-            a.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             if (
                 !SessionState.audio.value &&
                     p.currentMediaItem?.mediaId == item.id &&
                     !a.isChangingConfigurations
             ) {
                 p.pause()
-                val last = p.currentPosition
-                vm.app.io.launch { vm.db.save(item.id, last, percent(last, duration)) }
+                val last = p.currentPosition.coerceAtLeast(0L)
+                val dur = if (duration > 0) duration else item.duration
+                savedPositions[item.id] = last
+                saveProgress(item, last, dur)
             }
         }
+    }
+    LaunchedEffect(item.id) {
+        pos = savedPositions[item.id] ?: if (item.done) 0 else item.position
+        duration = item.duration
+        seek = null
+        error = false
     }
     LaunchedEffect(orientation) {
         a.requestedOrientation =
@@ -173,9 +233,9 @@ fun PlayerScreen(item: Item, at: Long) {
                 ActivityInfo.SCREEN_ORIENTATION_LOCKED,
             )[orientation]
     }
-    LaunchedEffect(p) {
+    LaunchedEffect(item.id, p) {
         while (isActive) {
-            pos = p.currentPosition
+            pos = p.currentPosition.coerceAtLeast(0L)
             if (p.duration > 0) duration = p.duration
             playing = p.isPlaying
             if (p.playbackState == Player.STATE_ENDED) {
@@ -183,10 +243,13 @@ fun PlayerScreen(item: Item, at: Long) {
                 if (loop != null) {
                     jump(loop.first)
                     p.play()
-                } else if (config[continuous] == true && next != null) {
-                    n.popBackStack()
-                    n.show(next, 0)
-                    break
+                } else if (config[continuous] == true) {
+                    val index = playlist.indexOfFirst { it.id == item.id }
+                    val nextItem = playlist.getOrNull(index + 1)
+                    if (nextItem != null) {
+                        switchTo(nextItem)
+                        break
+                    } else visible = true
                 } else visible = true
             }
             delay(250)
@@ -428,6 +491,7 @@ fun PlayerScreen(item: Item, at: Long) {
     }
 
     val moveGesture = rememberUpdatedState(newValue = { requestMove() })
+    val stepGesture = rememberUpdatedState(newValue = { delta: Int -> step(delta) })
 
     LaunchedEffect(deleteResult) {
         val result = deleteResult ?: return@LaunchedEffect
@@ -571,45 +635,118 @@ fun PlayerScreen(item: Item, at: Long) {
                         if (!locked)
                             awaitEachGesture {
                                 awaitFirstDown(requireUnconsumed = false)
-                                var scale = 1f
                                 var fourStart: Float? = null
                                 var fourTriggered = false
-                                fun spanOf(event: PointerEvent): Float {
+                                var fourSeen = false
+                                var hadTwo = false
+                                var finalized = false
+                                var twoEligible = true
+                                var pinching = false
+                                var twoStartX = 0f
+                                var twoStartY = 0f
+                                var twoStartSpan = 0f
+                                var lastTwoDx = 0f
+                                var lastTwoDy = 0f
+                                val swipeThreshold = maxOf(72.dp.toPx(), size.width * 0.16f)
+                                fun metrics(event: PointerEvent): FloatArray {
                                     val pts = event.changes.filter { it.pressed }.map { it.position }
-                                    if (pts.size < 4) return 0f
+                                    if (pts.size < 2) return floatArrayOf(0f, 0f, 0f)
                                     val cx = pts.sumOf { it.x.toDouble() } / pts.size
                                     val cy = pts.sumOf { it.y.toDouble() } / pts.size
-                                    var acc = 0.0
-                                    for (pt in pts) {
-                                        val dx = pt.x - cx
-                                        val dy = pt.y - cy
-                                        acc += dx * dx + dy * dy
+                                    val span =
+                                        if (pts.size == 2)
+                                            hypot(
+                                                (pts[0].x - pts[1].x).toDouble(),
+                                                (pts[0].y - pts[1].y).toDouble(),
+                                            ).toFloat()
+                                        else {
+                                            var acc = 0.0
+                                            for (pt in pts) {
+                                                val dx = pt.x - cx
+                                                val dy = pt.y - cy
+                                                acc += dx * dx + dy * dy
+                                            }
+                                            sqrt(acc).toFloat()
+                                        }
+                                    return floatArrayOf(span, cx.toFloat(), cy.toFloat())
+                                }
+                                fun finishTwo() {
+                                    if (finalized || !hadTwo) return
+                                    finalized = true
+                                    if (
+                                        !fourSeen &&
+                                            twoEligible &&
+                                            !pinching &&
+                                            abs(lastTwoDx) >= swipeThreshold &&
+                                            abs(lastTwoDx) > abs(lastTwoDy) * 1.5f
+                                    ) {
+                                        stepGesture.value(if (lastTwoDx < 0f) 1 else -1)
                                     }
-                                    return sqrt(acc).toFloat()
                                 }
                                 do {
                                     val event = awaitPointerEvent(PointerEventPass.Initial)
                                     val pressed = event.changes.count { it.pressed }
                                     if (pressed >= 4) {
-                                        val span = spanOf(event)
-                                        val start = fourStart
-                                        if (start == null) {
-                                            if (span > 0f) fourStart = span
-                                        } else if (!fourTriggered && span > start * 1.35f) {
-                                            fourTriggered = true
-                                            moveGesture.value()
+                                        fourSeen = true
+                                        twoEligible = false
+                                        val span = metrics(event)[0]
+                                        if (span > 0f) {
+                                            val start = fourStart
+                                            if (start == null) fourStart = span
+                                            else if (!fourTriggered && span > start * 1.35f) {
+                                                fourTriggered = true
+                                                moveGesture.value()
+                                            }
                                         }
                                         event.changes.forEach { it.consume() }
-                                    } else {
+                                    } else if (fourSeen && pressed > 0) {
                                         fourStart = null
-                                        if (pressed > 1) {
-                                            scale *= event.calculateZoom()
-                                            if (scale > 1.12f) aspect = 1
-                                            else if (scale < .88f) aspect = 0
+                                        event.changes.forEach { it.consume() }
+                                    } else if (pressed == 3) {
+                                        fourStart = null
+                                        hadTwo = true
+                                        twoEligible = false
+                                        event.changes.forEach { it.consume() }
+                                    } else if (pressed == 2) {
+                                        fourStart = null
+                                        val m = metrics(event)
+                                        val span = m[0]
+                                        val cx = m[1]
+                                        val cy = m[2]
+                                        if (!hadTwo) {
+                                            hadTwo = true
+                                            twoStartX = cx
+                                            twoStartY = cy
+                                            twoStartSpan = span
+                                            lastTwoDx = 0f
+                                            lastTwoDy = 0f
+                                        } else {
+                                            lastTwoDx = cx - twoStartX
+                                            lastTwoDy = cy - twoStartY
+                                            if (twoStartSpan > 0f) {
+                                                val ratio = span / twoStartSpan
+                                                if (ratio > 1.12f) {
+                                                    pinching = true
+                                                    aspect = 1
+                                                } else if (ratio < 0.88f) {
+                                                    pinching = true
+                                                    aspect = 0
+                                                }
+                                            }
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                    } else if (pressed == 0) {
+                                        if (hadTwo) {
+                                            finishTwo()
                                             event.changes.forEach { it.consume() }
                                         }
+                                    } else if (hadTwo) {
+                                        // Un dedo se levantó de un gesto de dos: bloquear el arrastre de uno.
+                                        finishTwo()
+                                        event.changes.forEach { it.consume() }
                                     }
                                 } while (event.changes.any { it.pressed })
+                                finishTwo()
                             }
                     }
                     .pointerInput(locked) {
@@ -683,7 +820,7 @@ fun PlayerScreen(item: Item, at: Long) {
                                     locked = false
                                     visible = true
                                 },
-                                onTap = { back() },
+                                onTap = { message = "Mantén pulsado para desbloquear" },
                             )
                         }
                         .padding(14.dp),

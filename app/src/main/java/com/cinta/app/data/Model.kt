@@ -28,6 +28,10 @@ val autoPip = booleanPreferencesKey("pip")
 val folio = stringPreferencesKey("folio")
 val layout = booleanPreferencesKey("list")
 val order = intPreferencesKey("order")
+val sortVideos = intPreferencesKey("sort_videos")
+val sortSaved = intPreferencesKey("sort_saved")
+val sortFolders = intPreferencesKey("sort_folders")
+val sortVault = intPreferencesKey("sort_vault")
 
 @HiltViewModel
 class Model @Inject constructor(application: Application) : AndroidViewModel(application) {
