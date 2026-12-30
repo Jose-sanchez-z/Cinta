@@ -888,6 +888,15 @@ private fun VaultPlayer(
     var controls by remember { mutableStateOf(true) }
     var seek by remember { mutableStateOf<Long?>(null) }
     var message by remember { mutableStateOf("") }
+    var showSplitPicker by remember { mutableStateOf(false) }
+    var splitSecond by remember { mutableStateOf<VaultVideo?>(null) }
+    var splitStartPos by remember { mutableLongStateOf(0L) }
+    var pendingResumePos by remember { mutableStateOf<Long?>(null) }
+    val scrubProvider =
+        rememberScrubThumbnailProvider(video.id) {
+            val file = File(File(VaultManager.vaultRoot(ctx), "blobs"), File(video.blob).name)
+            ScrubThumbnailProvider(ScrubSource.VaultSource(file, key))
+        }
 
     fun step(delta: Int) {
         val target = index + delta
@@ -923,10 +932,12 @@ private fun VaultPlayer(
                         .setMimeType(video.mime)
                         .build()
                 )
-        pos = 0L
+        val resumePosition = pendingResumePos ?: 0L
+        pendingResumePos = null
+        pos = resumePosition
         duration = video.duration
         seek = null
-        exo.setMediaSource(source)
+        exo.setMediaSource(source, resumePosition.coerceAtLeast(0L))
         exo.prepare()
         exo.playWhenReady = true
         controls = true
@@ -953,6 +964,30 @@ private fun VaultPlayer(
             message = ""
         }
     }
+    val secondVault = splitSecond
+    if (secondVault != null) {
+        SplitPlayerScreen(
+            first = SplitEntry.Vault(video),
+            second = SplitEntry.Vault(secondVault),
+            firstStartPosition = splitStartPos,
+            onExit = { remaining, remainingPos ->
+                splitSecond = null
+                VaultManager.touch()
+                if (remaining is SplitEntry.Vault) {
+                    val targetIdx = videos.indexOfFirst { it.id == remaining.video.id }
+                    if (targetIdx >= 0 && targetIdx != index) {
+                        pendingResumePos = remainingPos
+                        index = targetIdx
+                    } else {
+                        exo.seekTo(remainingPos.coerceAtLeast(0L))
+                        exo.play()
+                    }
+                }
+            },
+        )
+        return
+    }
+    val stepGesture = rememberUpdatedState(newValue = { delta: Int -> step(delta) })
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
             factory = { c ->
@@ -967,7 +1002,7 @@ private fun VaultPlayer(
         )
         Box(
             Modifier.fillMaxSize()
-                .pointerInput(index) {
+                .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val startX = down.position.x
@@ -1008,7 +1043,7 @@ private fun VaultPlayer(
                                 if (
                                     abs(dx) >= threshold && abs(dx) > abs(dy) * 1.5f
                                 ) {
-                                    step(if (dx < 0f) 1 else -1)
+                                    stepGesture.value(if (dx < 0f) 1 else -1)
                                 }
                             } else if (abs(dx) < slop && abs(dy) < slop) {
                                 controls = !controls
@@ -1035,6 +1070,20 @@ private fun VaultPlayer(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            TextButton(
+                onClick = {
+                    val others = videos.filter { it.id != video.id }
+                    if (others.isEmpty()) {
+                        message = "No hay otro video para dividir"
+                    } else {
+                        showSplitPicker = true
+                    }
+                }
+            ) {
+                Icon(Icons.Rounded.Splitscreen, null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Dividir")
+            }
         }
         if (controls) {
             Column(
@@ -1061,17 +1110,17 @@ private fun VaultPlayer(
                         )
                     }
                     Text(clock(seek ?: pos), fontSize = 12.sp)
-                    Slider(
-                        (seek ?: pos)
-                            .toFloat()
-                            .coerceIn(0f, duration.coerceAtLeast(1L).toFloat()),
-                        { seek = it.toLong() },
-                        Modifier.weight(1f).padding(horizontal = 8.dp),
-                        valueRange = 0f..duration.coerceAtLeast(1L).toFloat(),
-                        onValueChangeFinished = {
+                    ScrubPreviewSlider(
+                        position = pos,
+                        duration = duration,
+                        seekPosition = seek,
+                        onSeekChange = { seek = it },
+                        onSeekFinish = {
                             seek?.let { exo.seekTo(it) }
                             seek = null
                         },
+                        provider = scrubProvider,
+                        modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
                     )
                     Text(clock(duration), fontSize = 12.sp)
                 }
@@ -1085,5 +1134,24 @@ private fun VaultPlayer(
                     .padding(12.dp),
             )
         }
+    }
+    if (showSplitPicker) {
+        val options =
+            remember(videos, video.id) {
+                videos.filter { it.id != video.id }.map { SplitEntry.Vault(it) }
+            }
+        SplitVideoPickerDialog(
+            options = options,
+            onPick = { picked ->
+                showSplitPicker = false
+                if (picked is SplitEntry.Vault) {
+                    val last = exo.currentPosition.coerceAtLeast(0L)
+                    exo.pause()
+                    splitStartPos = last
+                    splitSecond = picked.video
+                }
+            },
+            onDismiss = { showSplitPicker = false },
+        )
     }
 }

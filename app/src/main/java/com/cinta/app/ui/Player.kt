@@ -93,6 +93,13 @@ fun PlayerScreen(initial: Item, at: Long) {
     var pos by remember { mutableLongStateOf(item.position) }
     var duration by remember { mutableLongStateOf(item.duration) }
     var seek by remember { mutableStateOf<Long?>(null) }
+    var sliderScrubbing by remember { mutableStateOf(false) }
+    val scrubProvider =
+        rememberScrubThumbnailProvider(item.source) {
+            ScrubThumbnailProvider(
+                ScrubSource.UriSource(a.applicationContext, Uri.parse(item.source))
+            )
+        }
     var playing by remember { mutableStateOf(false) }
     var speed by remember { mutableFloatStateOf(p.playbackParameters.speed) }
     var aspect by rememberSaveable { mutableIntStateOf(0) }
@@ -102,6 +109,9 @@ fun PlayerScreen(initial: Item, at: Long) {
     var error by remember { mutableStateOf(false) }
     var moveBusy by remember { mutableStateOf(false) }
     var showVaultAuth by remember { mutableStateOf(false) }
+    var showSplitPicker by remember { mutableStateOf(false) }
+    var splitSecond by remember { mutableStateOf<Item?>(null) }
+    var splitStartPos by remember { mutableLongStateOf(0L) }
     var moveProgress by remember { mutableFloatStateOf(0f) }
     var awaitingDelete by remember { mutableStateOf<VaultVideo?>(null) }
     var deleteNeedsRetry by remember { mutableStateOf(false) }
@@ -222,6 +232,7 @@ fun PlayerScreen(initial: Item, at: Long) {
         pos = savedPositions[item.id] ?: if (item.done) 0 else item.position
         duration = item.duration
         seek = null
+        sliderScrubbing = false
         error = false
     }
     LaunchedEffect(orientation) {
@@ -570,6 +581,32 @@ fun PlayerScreen(initial: Item, at: Long) {
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
             it?.let { subtitle(it, 0) }
         }
+    val secondItem = splitSecond
+    if (secondItem != null) {
+        SplitPlayerScreen(
+            first = SplitEntry.Normal(item),
+            second = SplitEntry.Normal(secondItem),
+            firstStartPosition = splitStartPos,
+            onExit = { remaining, remainingPos ->
+                splitSecond = null
+                if (remaining is SplitEntry.Normal) {
+                    resumeAt = remainingPos
+                    if (remaining.item.id != item.id) {
+                        currentId = remaining.item.id
+                        snapshot = remaining.item
+                        pos = remainingPos
+                        duration = remaining.item.duration
+                        vm.io { vm.db.open(remaining.item.id) }
+                    } else {
+                        pos = remainingPos
+                        jump(remainingPos)
+                        p.play()
+                    }
+                }
+            },
+        )
+        return
+    }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
             factory = { ctx ->
@@ -724,11 +761,13 @@ fun PlayerScreen(initial: Item, at: Long) {
                                             lastTwoDx = cx - twoStartX
                                             lastTwoDy = cy - twoStartY
                                             if (twoStartSpan > 0f) {
+                                                val deltaSpan = span - twoStartSpan
+                                                val minPinchPx = 24.dp.toPx()
                                                 val ratio = span / twoStartSpan
-                                                if (ratio > 1.12f) {
+                                                if (ratio > 1.12f && deltaSpan > minPinchPx) {
                                                     pinching = true
                                                     aspect = 1
-                                                } else if (ratio < 0.88f) {
+                                                } else if (ratio < 0.88f && -deltaSpan > minPinchPx) {
                                                     pinching = true
                                                     aspect = 0
                                                 }
@@ -883,17 +922,21 @@ fun PlayerScreen(initial: Item, at: Long) {
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(clock(seek ?: pos), fontSize = 12.sp)
-                        Slider(
-                            (seek ?: pos)
-                                .toFloat()
-                                .coerceIn(0f, duration.coerceAtLeast(1).toFloat()),
-                            { seek = it.toLong() },
-                            Modifier.weight(1f).padding(horizontal = 10.dp),
-                            valueRange = 0f..duration.coerceAtLeast(1).toFloat(),
-                            onValueChangeFinished = {
+                        ScrubPreviewSlider(
+                            position = pos,
+                            duration = duration,
+                            seekPosition = if (sliderScrubbing) seek else null,
+                            onSeekChange = {
+                                sliderScrubbing = true
+                                seek = it
+                            },
+                            onSeekFinish = {
                                 seek?.let { jump(it) }
                                 seek = null
+                                sliderScrubbing = false
                             },
+                            provider = scrubProvider,
+                            modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
                         )
                         Text(clock(duration), fontSize = 12.sp)
                     }
@@ -907,13 +950,25 @@ fun PlayerScreen(initial: Item, at: Long) {
                             aspect = (aspect + 1) % 4
                             message = listOf("Ajustar", "Rellenar", "Estirar", "16:9")[aspect]
                         }
+                        TextButton({
+                            val others = liveVideos.filter { it.id != item.id }
+                            if (others.isEmpty()) {
+                                message = "No hay otro video para dividir"
+                            } else {
+                                showSplitPicker = true
+                            }
+                        }) {
+                            Icon(Icons.Rounded.Splitscreen, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Dividir")
+                        }
                         Action(Icons.Rounded.Subtitles, "Subtítulos") { panel = true }
                         Action(Icons.Rounded.NoteAlt, "Notas") { panel = true }
                         Action(Icons.Rounded.MoreHoriz, "Más opciones") { panel = true }
                     }
                 }
             }
-            if (seek != null || message.isNotEmpty() || error)
+            if ((seek != null && !sliderScrubbing) || message.isNotEmpty() || error)
                 Text(
                     if (error) "No se pudo reproducir el archivo"
                     else seek?.let(::clock) ?: message,
@@ -955,6 +1010,27 @@ fun PlayerScreen(initial: Item, at: Long) {
                 }
             }
         }
+    }
+
+    if (showSplitPicker) {
+        val options =
+            remember(liveVideos, item.id) {
+                liveVideos.filter { it.id != item.id }.map { SplitEntry.Normal(it) }
+            }
+        SplitVideoPickerDialog(
+            options = options,
+            onPick = { picked ->
+                showSplitPicker = false
+                if (picked is SplitEntry.Normal) {
+                    val last = p.currentPosition.coerceAtLeast(0L)
+                    saveProgress(item, last, if (duration > 0) duration else item.duration)
+                    p.pause()
+                    splitStartPos = last
+                    splitSecond = picked.item
+                }
+            },
+            onDismiss = { showSplitPicker = false },
+        )
     }
 
     if (showVaultAuth) {
